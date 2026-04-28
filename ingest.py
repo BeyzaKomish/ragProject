@@ -1,92 +1,142 @@
-import weaviate # to talk to weaviate database
-import weaviate.classes as wsc
-import fitz # to read text pdf files
-import os # to read files from directory
+import weaviate
+from weaviate.classes.config import Property, DataType, Configure
+from sentence_transformers import SentenceTransformer
+import os
+import re
+import pypdf
 
-def connect_to_weaviate():
-    """Establishes a connection to the local Weaviate instance."""
-    try:
-        # Weaviate's Python client is smart enough to find the local instance
-        # running on http://localhost:8080 by default.
-        client = weaviate.connect_to_local()
-        print("✅ Successfully connected to Weaviate!")
-        return client
-    except Exception as e:
-        print(f"❌ An error occurred connecting to Weaviate: {e}")
-        # If we can't connect, we stop the script.
-        exit()
+# --- CONFIGURATION ---
+DATA_FOLDER = "data"
+COLLECTION_NAME = "Instructions"
 
+# 1. Load Multilingual Model
+print("⏳ Loading Multilingual Model...")
+embed_model = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2')
 
-def load_files_from_directory(directory):
-    files = []
-    print(f"Loading files from directory: {directory}")
-    for filename in os.listdir(directory):
-        if filename.endswith(".pdf"):
-            file_path = os.path.join(directory, filename)
-            doc = fitz.open(file_path)
-        
+# 2. Connect to Port 8090
+client = weaviate.connect_to_custom(
+    http_host="localhost",
+    http_port=8090,
+    http_secure=False,
+    grpc_host="localhost",
+    grpc_port=50051,
+    grpc_secure=False,
+)
 
-            text = ""
-            for page in doc:
-                text += page.get_text("text")
-
-            files.append({"filename": filename, "text": text})
-            print(f"Loaded file: {filename}")
-    return files
-
-def chunk_test(files):
-    chunked_data = []
-    print("Chunking files...")
-    for file in files:
-        chunks = file["text"].split("\n\n") # simple chunking by paragraphs
-        for i, chunk_test in enumerate(chunks):
-            chunked_data.append({
-                "content": chunk_test.strip(),
-                "source": file["filename"],
-            })
-        print(f"Chunked {file['filename']} into {len(chunks)} chunks.")
-        return chunked_data
-        
-
-# main ingestion logic 
-def main():
-
-    client = connect_to_weaviate()
-    data_folder = "data" # folder containing pdf files
-    collection_name = "Instructions" # weaviate collection name
-
-    #preparing the collection in weaviate
-    # deleting the collection if it already exists
-    if client.collections.exists(collection_name):
-        client.collections.delete(collection_name)
-        print(f"Deleted existing collection: {collection_name}")
-
-    # creating the collection
-    instrunctions_collection = client.collections.create(
-        name = collection_name,
-        vectorizer_config = weaviate.classes.config.Configure.Vectorizer.text2vec_cohere()
+def create_collection():
+    if client.collections.exists(COLLECTION_NAME):
+        client.collections.delete(COLLECTION_NAME)
+    
+    # Configure HNSW index explicitly for Cosine distance
+    client.collections.create(
+        name=COLLECTION_NAME,
+        properties=[
+            Property(name="content", data_type=DataType.TEXT),
+            Property(name="source", data_type=DataType.TEXT),
+            Property(name="article", data_type=DataType.TEXT),
+            Property(name="section", data_type=DataType.TEXT),
+        ],
+        vector_config=Configure.VectorIndex.hnsw(
+            distance_metric=weaviate.classes.config.VectorDistances.COSINE
+        )
     )
-    print(f"Created collection: {collection_name}")
+    print(f"✅ Collection '{COLLECTION_NAME}' created.")
 
-    # load and chunk the documents
-    raw_files = load_files_from_directory(data_folder)
-    data_to_ingest = chunk_test(raw_files)
+def smart_chunk_logic(filepath):
+    """
+    Custom Logic: Splits PDF by 'MADDE' (Article) but keeps 'BÖLÜM' (Section) context.
+    """
+    reader = pypdf.PdfReader(filepath)
+    full_text = ""
+    for page in reader.pages:
+        full_text += page.extract_text() + "\n"
 
-    # ingest the chunked data into weaviate
-    print("Ingesting data into Weaviate...")
-    with instrunctions_collection.batch.dynamic() as batch:
-        for record in data_to_ingest:
-            batch.add_object(properties = record)
+    # Cleaning: Remove header/footer noise if distinct, normalize spaces
+    # Regex Explanation:
+    # 1. Finds 'BİRİNCİ BÖLÜM', 'İKİNCİ BÖLÜM' etc. to update context.
+    # 2. Finds 'MADDE 1-', 'MADDE 2-' to split chunks.
+    
+    chunks = []
+    lines = full_text.split('\n')
+    
+    current_section = "Genel"
+    current_article_buffer = ""
+    current_article_title = "Giriş"
+    
+    # Regex patterns
+    section_pattern = re.compile(r"([A-ZİĞÜŞÖÇ]+\s+BÖLÜM)") # e.g., "BİRİNCİ BÖLÜM"
+    article_pattern = re.compile(r"^(MADDE\s+\d+)")        # e.g., "MADDE 1"
 
-    print("Data ingestion complete.")
+    for line in lines:
+        line = line.strip()
+        if not line: continue
 
-    count = instrunctions_collection.aggregate.over_all(total_count = True)
-    print(f"Total records in collection '{collection_name}': {count.total_count}")
+        # A. Check for New Section (Bölüm)
+        section_match = section_pattern.search(line)
+        if section_match:
+            current_section = section_match.group(1)
+            # Don't split just yet, wait for the next Madde
 
-    client.close()
-    print("Weaviate client connection closed.")
+        # B. Check for New Article (Madde)
+        article_match = article_pattern.search(line)
+        if article_match:
+            # 1. Save the PREVIOUS article (if exists)
+            if current_article_buffer:
+                chunks.append({
+                    "text": current_article_buffer.strip(),
+                    "section": current_section,
+                    "article": current_article_title
+                })
+            
+            # 2. Start NEW article
+            current_article_title = article_match.group(1) # e.g. "MADDE 5"
+            current_article_buffer = line + " " # Start buffer with title
+        else:
+            # C. Just normal text, append to current buffer
+            current_article_buffer += line + " "
+
+    # Don't forget the very last article in the buffer!
+    if current_article_buffer:
+        chunks.append({
+            "text": current_article_buffer.strip(),
+            "section": current_section,
+            "article": current_article_title
+        })
+
+    return chunks
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        create_collection()
+        collection = client.collections.get(COLLECTION_NAME)
+        
+        for filename in os.listdir(DATA_FOLDER):
+            if filename.endswith(".pdf"):
+                print(f"📄 Processing Regulation: {filename}...")
+                
+                # 1. Smart Parsing
+                chunks = smart_chunk_logic(os.path.join(DATA_FOLDER, filename))
+                print(f"   -> Extracted {len(chunks)} Articles (Maddeler).")
 
-   
+                # 2. Vectorize & Insert
+                for i, item in enumerate(chunks):
+                    # Combine context for the AI: "SECTION: X. CONTENT: Y"
+                    combined_text = f"BÖLÜM: {item['section']}\n{item['text']}"
+                    
+                    vector = embed_model.encode(combined_text).tolist()
+                    
+                    collection.data.insert(
+                        properties={
+                            "content": combined_text, # We store the full text
+                            "source": filename,
+                            "section": item['section'],
+                            "article": item['article']
+                        },
+                        vector=vector
+                    )
+                    if i % 10 == 0: print(f"   Inserted {i}/{len(chunks)}...", end="\r")
+
+        print("\n🎉 Ingestion Complete! Ready for specific regulation questions.")
+    finally:
+        client.close()

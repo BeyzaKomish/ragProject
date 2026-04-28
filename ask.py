@@ -1,9 +1,26 @@
 import weaviate
-import cohere 
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
 import os
 from dotenv import load_dotenv
 
 load_dotenv()  # Load environment variables from .env file
+
+COLLECTION_NAME = "Instructions"
+MODEL_NAME = "distilgpt2"
+
+def load_local_model(model_name):
+    # downloads and loads the model and tokenizer from local disk
+    print(f"Loading tokenizer for: {model_name}")
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    print("✅ Tokenizer loaded successfully!")
+
+    print(f"Loading model for: {model_name}")
+    model = AutoModelForCausalLM.from_pretrained(model_name, device_map="cpu")
+    print("✅ Model loaded successfully!")
+
+    return tokenizer, model
+    
 
 def connect_to_weaviate():
    
@@ -22,14 +39,13 @@ def retrieve_context(query_text , collection):
 
     response = collection.query.near_text( #converts query text to vectors and searches for the chunk in database with the most similarities
         query = query_text,
-        limit = 3
+        limit = 1
     )
 
     context ="\n\n---\n\n".join([item.properties['content'] for item in response.objects])# combines the 3 seperate chunks into one string with --- in between
     return context
 
-def generate_response(query_text, context):
-    co = cohere.Client()
+def generate_response(query_text, context , tokenizer , model):
 
     prompt = (
     f"Based *only* on the following context, please answer the question.\n\n"
@@ -37,22 +53,29 @@ def generate_response(query_text, context):
     f"Question: {query_text}\n"
     f"Answer:"
     )
-    response  = co.chat(
-        model = "command-a-03-2025",
-        message = prompt,
-        temperature = 0.3
-    )
-    return response.text
 
+    inputs = tokenizer(prompt, return_tensors="pt")
+    outputs = model.generate(**inputs, max_new_tokens=250)
+    response = tokenizer.decode(outputs[0], skip_special_tokens=True)
+
+    return response
+    
 def main():
+    client = None
     try:
+
+        tokenizer , model = load_local_model(MODEL_NAME)
+
+        client , instructions_collection = connect_to_weaviate()
+
         question = "UMDE yönergesinin anlatmak istediği nedir?"
 
         print(f"Searching for context related to : {question}")
+
         retrieved_context = retrieve_context(question, instructions_collection)
 
         print("Generating response based on retrieved context...")
-        answer = generate_response(question, retrieved_context) 
+        answer = generate_response(question, retrieved_context ,tokenizer ,model) 
 
         print("\n---ANSWER---")
         print(answer)
